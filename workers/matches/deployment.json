@@ -1,0 +1,24 @@
+{
+  "account_id": "3d8114f9a7563f324765da7b045188e8",
+  "zone_id": "046d9239ead53b56476fdf0ed70aa350",
+  "script_name": "cs2-matches-api",
+  "namespace_title": "CS2_MATCHES_KV",
+  "route_pattern": "cs2.snowblog.xyz/matches*",
+  "metadata": {
+    "main_module": "index.js",
+    "compatibility_date": "2026-12-04",
+    "bindings": [
+      {
+        "type": "kv_namespace",
+        "name": "MATCHES_KV",
+        "namespace_id": "a01a07e4649a41418f4b42b9b9816f5b"
+      }
+    ],
+    "keep_bindings": ["secret_text"],
+    "observability": {
+      "enabled": true,
+      "logs": { "enabled": true, "invocation_logs": true },
+      "traces": { "enabled": true }
+    }
+  }
+}

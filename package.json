@@ -6,7 +6,9 @@
   "scripts": {
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test:matches": "node --test workers/matches/index.test.js",
+    "deploy:matches": "node workers/matches/deploy.mjs"
   },
   "dependencies": {
     "gsap": "^3.15.0",
