@@ -1,4 +1,5 @@
-const DATA_KEY = 'matches'
+import { existingIds, insertMatches, MatchValidationError, readPage } from './storage.js'
+
 const MAX_BODY_BYTES = 1024 * 1024
 const ALLOWED_METHODS = 'GET, HEAD, POST, OPTIONS'
 const DEFAULT_PAGE_SIZE = 20
@@ -86,7 +87,8 @@ async function readBody(request) {
 
 async function handleRequest(request, env) {
   const url = new URL(request.url)
-  if (url.pathname !== '/matches' && url.pathname !== '/matches/') {
+  const checkingIds = url.pathname === '/matches/exists' || url.pathname === '/matches/exists/'
+  if (!checkingIds && url.pathname !== '/matches' && url.pathname !== '/matches/') {
     return jsonResponse({ error: 'not_found' }, 404)
   }
 
@@ -103,6 +105,9 @@ async function handleRequest(request, env) {
 
   if (!['GET', 'HEAD', 'POST'].includes(request.method)) {
     return jsonResponse({ error: 'method_not_allowed' }, 405, { Allow: ALLOWED_METHODS })
+  }
+  if (checkingIds && request.method !== 'POST') {
+    return jsonResponse({ error: 'method_not_allowed' }, 405, { Allow: 'POST, OPTIONS' })
   }
 
   if (request.method === 'POST') {
@@ -130,15 +135,32 @@ async function handleRequest(request, env) {
         ? jsonResponse({ error: 'payload_too_large', maxBytes: MAX_BODY_BYTES }, 413)
         : jsonResponse({ error: 'invalid_request_body' }, 400)
     }
+    let parsed
     try {
-      JSON.parse(body.text)
+      parsed = JSON.parse(body.text)
     } catch {
       return jsonResponse({ error: 'invalid_json' }, 400)
     }
 
-    const updatedAt = new Date().toISOString()
-    await env.MATCHES_KV.put(DATA_KEY, body.text, { metadata: { updatedAt } })
-    return jsonResponse({ ok: true, updatedAt, bytes: body.bytes })
+    try {
+      if (checkingIds) {
+        if (!Array.isArray(parsed?.match_ids) || parsed.match_ids.length > 100) {
+          return jsonResponse({ error: 'invalid_match_ids', message: 'Provide {match_ids: [...]} with at most 100 IDs.' }, 400)
+        }
+        return jsonResponse(await existingIds(env.MATCHES_DB, parsed.match_ids))
+      }
+      const records = Array.isArray(parsed) ? parsed : parsed?.matches
+      if (!Array.isArray(records) || records.length > 1000) {
+        return jsonResponse({ error: 'invalid_matches', message: 'Provide an array or {matches: [...]} with at most 1000 matches.' }, 400)
+      }
+      const result = await insertMatches(env.MATCHES_DB, records, new Date().toISOString())
+      return jsonResponse({ ok: true, ...result, bytes: body.bytes })
+    } catch (error) {
+      if (error instanceof MatchValidationError) {
+        return jsonResponse({ error: checkingIds ? 'invalid_match_ids' : 'invalid_matches', message: error.message }, 400)
+      }
+      throw error
+    }
   }
 
   const pagination = paginationParams(url.searchParams)
@@ -148,24 +170,9 @@ async function handleRequest(request, env) {
       message: 'page (or pages) must be a positive safe integer; size must be an integer from 1 to 100. Do not repeat parameters.',
     }, 400)
   }
-  const { value, metadata } = await env.MATCHES_KV.getWithMetadata(DATA_KEY, 'text')
-  if (value === null) {
-    return jsonResponse({ error: 'no_data' }, 404)
-  }
-  const headers = metadata?.updatedAt ? { 'X-Matches-Updated-At': metadata.updatedAt } : {}
-  const stored = JSON.parse(value)
-  const items = Array.isArray(stored) ? stored : Array.isArray(stored?.matches) ? stored.matches : null
-  if (items === null) {
-    // Preserve the original response for non-list JSON unless pagination is requested.
-    return pagination.explicit
-      ? jsonResponse({ error: 'data_not_paginateable', message: 'Store an array or an object with a matches array.' }, 400, headers)
-      : new Response(value, { headers: responseHeaders(headers) })
-  }
   const { page, size } = pagination
-  const total = items.length
-  const totalPages = Math.ceil(total / size)
-  const start = page > totalPages ? total : (page - 1) * size
-  return jsonResponse({ data: items.slice(start, start + size), page, size, total, totalPages, hasNext: page < totalPages }, 200, headers)
+  const result = await readPage(env.MATCHES_DB, page, size)
+  return jsonResponse(result.body, 200, result.updatedAt ? { 'X-Matches-Updated-At': result.updatedAt } : {})
 }
 
 export default {

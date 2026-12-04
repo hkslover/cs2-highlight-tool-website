@@ -9,6 +9,11 @@
     "compatibility_date": "2026-12-04",
     "bindings": [
       {
+        "type": "d1",
+        "name": "MATCHES_DB",
+        "database_id": "c91765e1-5e5c-4b2a-bf66-ac12a3c479fe"
+      },
+      {
         "type": "kv_namespace",
         "name": "MATCHES_KV",
         "namespace_id": "a01a07e4649a41418f4b42b9b9816f5b"

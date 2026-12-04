@@ -1,94 +1,109 @@
 # Matches API
 
-地址：`https://cs2.snowblog.xyz/matches`（也接受末尾 `/` 和查询参数）。
+地址：`https://cs2.snowblog.xyz/matches`。比赛档案保存到 D1 `cs2-matches`，每场一行，历史持续累积。
 
 | 请求 | 行为 |
 | --- | --- |
-| `GET` | 公开读取比赛列表，默认返回第 1 页、每页 20 条 |
-| `POST` | 验证 Bearer 密钥后，用本次 JSON 完整覆盖上一份数据 |
-| `HEAD` | 读取状态及响应头，不返回响应体 |
-| `OPTIONS` | CORS 预检，允许 `Authorization`、`Content-Type` |
+| `GET /matches` | 公开读取，按比赛时间倒序，默认第 1 页、每页 20 条 |
+| `POST /matches` | 验证密钥后追加新比赛；已有 `match_id` 一律忽略，不覆盖、不删除 |
+| `POST /matches/exists` | 验证密钥后批量判断哪些比赛 ID 已同步 |
+| `HEAD /matches` | 与 GET 相同的状态、响应头，没有响应体 |
+| `OPTIONS` | CORS 预检，允许 Authorization 和 Content-Type |
 
-POST 支持任意合法 JSON，最大 1 MiB（按 UTF-8 字节计），要求 `Content-Type: application/json` 或 `application/*+json`。写入成功返回 `{ "ok": true, "updatedAt": "...", "bytes": 123 }`；未提供正确密钥返回 401；非法 JSON 返回 400；体积超限返回 413。首次提交前 GET 返回 404 / `{"error":"no_data"}`。
+地址支持末尾 `/`。比赛接口允许跨域读取及携带密钥的 POST。密钥为 Cloudflare 中的 `MATCHES_WRITE_TOKEN` Secret，本机 `.env.matches.local` 被 Git 忽略；不要把它写入源码、前端或 URL。
 
-POST 的存储格式不变，分页不会改写 KV 中的完整 JSON。
+## 追加比赛
 
-数据没有自动过期时间。GET 返回 `X-Matches-Updated-At` 响应头。响应使用 `Cache-Control: no-store`，避免额外的浏览器和 CDN 缓存；KV 自身仍是最终一致的，跨节点更新可能延迟约 60 秒或更久。POST 的成功响应表示 KV 写入已完成，不保证所有节点立即读到新值。
-
-## 调用
-
-项目根目录的 `.env.matches.local` 保存生产写入密钥（已被 `.gitignore` 排除）。密钥在 Cloudflare 中保存为 `MATCHES_WRITE_TOKEN` Secret；不要写进前端、仓库或 URL。
-
-在项目根目录执行，`matches.json` 是你准备上传的 JSON 文件：
+接受数组，或旧格式 `{"matches":[...]}`。每场必须有正整数 `match_id`；数字字符串会规范为整数。保留其他原始字段，例如队伍、比分、赛事、详情 URL、demo_link、fetched_at、updated_at。
 
 ```sh
 source .env.matches.local
 curl --fail-with-body https://cs2.snowblog.xyz/matches \
   -H "Authorization: Bearer $MATCHES_WRITE_TOKEN" \
   -H 'Content-Type: application/json' \
-  --data-binary @matches.json
-
-curl --fail-with-body 'https://cs2.snowblog.xyz/matches?pages=2&size=20'
+  --data-binary @new-matches.json
 ```
 
-GET 公开，POST 只有持有密钥才能更新；已允许跨域读取和携带密钥的跨域 POST。
-
-## 分页
-
-`GET /matches` 默认第 1 页、每页 20 条。`page` 和 `pages` 是页码参数的两种写法，从 1 开始；`size` 为每页条数，范围是 1 至 100。
-
-例如 `GET /matches?pages=2&size=20` 返回以下结构，`data` 包含第 2 页的实际记录：
+写入返回：
 
 ```json
-{
-  "data": [],
-  "page": 2,
-  "size": 20,
-  "total": 167,
-  "totalPages": 9,
-  "hasNext": true
-}
+{"ok":true,"inserted":2,"skipped":3,"total":206,"updatedAt":"2026-12-04T18:00:00.000Z","bytes":1234}
 ```
 
-示例省略了 `data` 中的实际记录。客户端需要从响应的 `data` 字段读取比赛列表，不能再把整个响应当作数组。
+`inserted` 是新增数，`skipped` 包含数据库中已有及同一批次重复的 ID。空数组不会清库。旧脚本发送完整快照也兼容：只插入尚未存在的比赛，快照中省略的历史比赛不会被删除。即使重试，旧行也不会改变；无新增时不会推进 updatedAt。
 
-支持 KV 中直接保存数组或保存 `{"matches":[...]}`，两种格式均分页返回列表。超过末页时返回空 `data`，空列表的 `totalPages` 为 0。非法数字、重复参数、冲突的 `page` 与 `pages`、超出范围的 `size` 返回 400，且不会读取 KV。
+POST 最大 1 MiB、每批最多 1000 场，要求 JSON Content-Type。日期或记录无效时整批返回 400；D1 批处理发生错误时整批回滚，返回 503。未提供正确密钥返回 401。不再支持把任意标量或不含比赛列表的 JSON 当作存储快照。
 
-不含列表的 JSON 在未传分页参数时仍原样返回；显式请求分页时返回 400 / `data_not_paginateable`。Worker 仍从 KV 读取完整快照后截取当前页，减少的是传给客户端的响应体。
+## 抓取端增量同步
 
-## 部署与费用
+每轮访问 HLTV results，提取其中的比赛 ID，分批查询：
 
-API 是独立的 `cs2-matches-api` Worker，绑定 `CS2_MATCHES_KV`，KV key 为 `matches`。部署参数见 `deployment.json`，代码见 `index.js`。
+```sh
+curl --fail-with-body https://cs2.snowblog.xyz/matches/exists \
+  -H "Authorization: Bearer $MATCHES_WRITE_TOKEN" \
+  -H 'Content-Type: application/json' \
+  --data '{"match_ids":[2401068,2401067,9999999]}'
+```
 
-域名的 Worker Route 为 `cs2.snowblog.xyz/matches*`，以支持查询参数；代码严格只接受 `/matches` 与 `/matches/`，类似 `/matches-other` 或 `/matches/nested` 的地址返回 404。这个前缀范围内的请求（含失败请求、OPTIONS）会调用 API Worker。
+```json
+{"existing":[2401068,2401067],"missing":[9999999]}
+```
 
-首页继续由原 `cs2-highlight-tool-website` Worker 的静态资源托管，并保留原 Git 自动部署。API 独立运行，首页及 JS/CSS/图片/视频请求不会经过 API Worker；API 请求计入 Workers 额度，KV 读写另外计入 KV 额度。若首页将来主动调用 API，该调用会单独计数。
+每次最多检查 100 个 ID，重复 ID 自动合并；空列表返回两个空数组。只对 missing 抓取详情并提交，existing 不再访问详情。没有新比赛时无需调用追加接口。20 仅为 API 默认每页条数，不是抓取数量或历史数量的限制。
 
-### GitHub 自动部署
+避免把尚未抓取成功的 ID 作为占位记录提交：一旦入库，之后便按既有比赛跳过。按“已有即忽略”的规则，原来为空的 demo_link 或比赛时间也不会被后续重复提交补齐。
 
-API 已连接同一个 GitHub 仓库 `hkslover/cs2-highlight-tool-website` 的 `main` 分支，由 Cloudflare Workers Builds 监听推送。修改 `workers/matches/` 下的文件并推送到 `main` 后，自动执行：
+## 时间排序与分页
 
-GitHub 推送触发自动测试与部署的流程已验证成功。后续更新通过提交并推送到 `main` 发布。
+- `page` 或 `pages`：默认 1，正整数、安全整数范围内。
+- `size`：默认 20，1 至 100。
+- 非法数字、重复参数、冲突的 page/pages 返回 400，且不会访问 D1。
 
-| 设置 | 值 |
-| --- | --- |
-| 根目录 | `/workers/matches` |
-| 构建命令 | `node --test index.test.js` |
-| 部署命令 | `node deploy.mjs` |
-| 监听路径 | `workers/matches/*` |
+```text
+GET /matches?pages=2&size=20
+```
 
-构建使用 Cloudflare 中已有的构建 API Token；生产写入密钥保留在 Worker 的 Secret 中，不提交到 GitHub，也不放入构建变量。
+```json
+{"data":[],"page":2,"size":20,"total":204,"totalPages":11,"hasNext":true}
+```
 
-### 手动部署
+示例省略了 data 内的实际记录。超过末页返回空 data；空数据库返回 200、total=0、totalPages=0。
 
-修改代码后运行：
+排序优先使用 `match_time`，要求带时区的 ISO 时间戳；统一换算为 UTC 时间排序。仅有 `match_date`（有效 YYYY-MM-DD）时，内部排序键取当天 UTC 00:00；这不表示已知开赛时间，原始 match_time 仍为空。日期也未知的历史记录排在末尾。同一排序键下按 match_id 倒序稳定排序。fetched_at、updated_at 不作为比赛时间。
+
+响应保留 `X-Matches-Updated-At`，表示档案最后新增时间；使用 `Cache-Control: no-store` 避免额外 HTTP 缓存。
+
+## D1 存储与迁移
+
+`migrations/0001_matches.sql` 定义：
+
+- matches：match_id 主键、sort_time 排序键、payload 原始记录 JSON、ingested_at 入库时间。
+- idx_matches_time：时间和 ID 的复合索引。
+- match_stats：触发器维护总条数和最后新增时间，分页无需每次扫描全表计数。
+
+`INSERT ... ON CONFLICT(match_id) DO NOTHING RETURNING match_id` 保证只新增。批量写入和分页读取分别通过一次 D1 batch 完成。查询只提取当前页，不再读取、解析整个历史 JSON；较深页码的 OFFSET 仍会增加扫描量。
+
+旧 `CS2_MATCHES_KV` 及其 matches key 保留为迁移前备份，运行时不再读写它。D1 出错时返回 503，不会自动切回已经过期的 KV。此 KV 备份不会包含迁移后新增的记录。
+
+迁移脚本可重复运行，不改写已有行，也不删除 KV：
+
+```sh
+# 通过凭据管理方式设置 CLOUDFLARE_API_TOKEN，需 KV 读取及 D1 编辑权限
+npm run migrate:matches
+```
+
+先迁移、再发布 Worker；发布后再次迁移并比较 ID，接收切换前最后一批 KV 写入。SQL 迁移通过上述独立凭据执行，不要求 Git 构建 Token 获得 D1 管理权限。
+
+## 部署
+
+运行参数、D1/KV 绑定见 deployment.json。Worker 仍为独立的 cs2-matches-api，路由 cs2.snowblog.xyz/matches*。首页由原静态资源 Worker 提供，不会经过这个 API。
+
+GitHub 仓库 hkslover/cs2-highlight-tool-website 的 main 分支已连接 Workers Builds，监听 workers/matches/*，根目录 /workers/matches，构建命令 `node --test index.test.js`，部署命令 `node deploy.mjs`。测试使用 Node 内置 SQLite，需要 Node 22.13+，不安装第三方测试依赖。
 
 ```sh
 npm run test:matches
-# 先通过你的凭据管理方式设置 CLOUDFLARE_API_TOKEN，然后：
+# 先配置具有 Workers Scripts 编辑和此域名 Workers Routes 编辑权限的 CLOUDFLARE_API_TOKEN
 npm run deploy:matches
 ```
 
-部署脚本需要 Cloudflare API Token，权限包括账户的 Workers Scripts 编辑（包含读取 Worker）以及此域名的 Workers Routes 编辑。脚本通过 Cloudflare REST API 发布，默认保留线上写入密钥；仅当环境中提供 `MATCHES_WRITE_TOKEN` 时才设置/轮换该密钥。脚本不会把 `.env.matches.local` 自动加载为部署凭据。
-
-本地检查使用 Node 内置测试运行器和内存 KV 替身；线上部署后还需验证 Cloudflare 中真实 KV 的读写。
+部署上传 index.js 和 storage.js，默认保留线上 Secret。仅显式提供 MATCHES_WRITE_TOKEN 环境变量时才轮换密钥；脚本不会自动加载 .env.matches.local，也不会自动执行 SQL 迁移。

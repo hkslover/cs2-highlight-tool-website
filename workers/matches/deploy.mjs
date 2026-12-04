@@ -2,7 +2,10 @@ import { readFile } from 'node:fs/promises'
 
 // Deploy only the API Worker. The website's existing build stays independent.
 const config = JSON.parse(await readFile(new URL('./deployment.json', import.meta.url), 'utf8'))
-const source = await readFile(new URL('./index.js', import.meta.url), 'utf8')
+const modules = await Promise.all(['index.js', 'storage.js'].map(async name => ({
+  name,
+  source: await readFile(new URL(`./${name}`, import.meta.url), 'utf8'),
+})))
 const apiToken = process.env.CLOUDFLARE_API_TOKEN
 if (!apiToken) throw new Error('Set CLOUDFLARE_API_TOKEN before deploying.')
 
@@ -41,7 +44,9 @@ if (!workers.some(worker => worker.id === config.script_name) && !process.env.MA
 
 const form = new FormData()
 form.append('metadata', new Blob([JSON.stringify(config.metadata)], { type: 'application/json' }))
-form.append('index.js', new Blob([source], { type: 'application/javascript+module' }), 'index.js')
+for (const { name, source } of modules) {
+  form.append(name, new Blob([source], { type: 'application/javascript+module' }), name)
+}
 await api(basePath, 'PUT', form)
 if (process.env.MATCHES_WRITE_TOKEN) {
   await api(`${basePath}/secrets`, 'PUT', {

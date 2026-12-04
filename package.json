@@ -8,6 +8,7 @@
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
     "test:matches": "node --test workers/matches/index.test.js",
+    "migrate:matches": "node workers/matches/migrate.mjs",
     "deploy:matches": "node workers/matches/deploy.mjs"
   },
   "dependencies": {
