@@ -1,6 +1,22 @@
 const DATA_KEY = 'matches'
 const MAX_BODY_BYTES = 1024 * 1024
 const ALLOWED_METHODS = 'GET, HEAD, POST, OPTIONS'
+const DEFAULT_PAGE_SIZE = 20
+const MAX_PAGE_SIZE = 100
+
+function paginationParams(searchParams) {
+  const keys = ['page', 'pages', 'size']
+  if (keys.some(key => searchParams.getAll(key).length > 1)) return null
+  const pageValue = searchParams.get('page') ?? searchParams.get('pages') ?? '1'
+  const sizeValue = searchParams.get('size') ?? String(DEFAULT_PAGE_SIZE)
+  if (!/^[1-9]\d*$/.test(pageValue) || !/^[1-9]\d*$/.test(sizeValue)) return null
+  if (searchParams.has('page') && searchParams.has('pages')
+    && searchParams.get('page') !== searchParams.get('pages')) return null
+  const page = Number(pageValue)
+  const size = Number(sizeValue)
+  if (!Number.isSafeInteger(page) || !Number.isSafeInteger(size) || size > MAX_PAGE_SIZE) return null
+  return { page, size, explicit: keys.some(key => searchParams.has(key)) }
+}
 
 function jsonResponse(value, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(value), {
@@ -125,15 +141,31 @@ async function handleRequest(request, env) {
     return jsonResponse({ ok: true, updatedAt, bytes: body.bytes })
   }
 
+  const pagination = paginationParams(url.searchParams)
+  if (!pagination) {
+    return jsonResponse({
+      error: 'invalid_pagination',
+      message: 'page (or pages) must be a positive safe integer; size must be an integer from 1 to 100. Do not repeat parameters.',
+    }, 400)
+  }
   const { value, metadata } = await env.MATCHES_KV.getWithMetadata(DATA_KEY, 'text')
   if (value === null) {
     return jsonResponse({ error: 'no_data' }, 404)
   }
-  return new Response(value, {
-    headers: responseHeaders(metadata?.updatedAt
-      ? { 'X-Matches-Updated-At': metadata.updatedAt }
-      : {}),
-  })
+  const headers = metadata?.updatedAt ? { 'X-Matches-Updated-At': metadata.updatedAt } : {}
+  const stored = JSON.parse(value)
+  const items = Array.isArray(stored) ? stored : Array.isArray(stored?.matches) ? stored.matches : null
+  if (items === null) {
+    // Preserve the original response for non-list JSON unless pagination is requested.
+    return pagination.explicit
+      ? jsonResponse({ error: 'data_not_paginateable', message: 'Store an array or an object with a matches array.' }, 400, headers)
+      : new Response(value, { headers: responseHeaders(headers) })
+  }
+  const { page, size } = pagination
+  const total = items.length
+  const totalPages = Math.ceil(total / size)
+  const start = page > totalPages ? total : (page - 1) * size
+  return jsonResponse({ data: items.slice(start, start + size), page, size, total, totalPages, hasNext: page < totalPages }, 200, headers)
 }
 
 export default {
