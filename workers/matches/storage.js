@@ -3,6 +3,12 @@ VALUES (?, ?, ?, ?) ON CONFLICT(match_id) DO NOTHING RETURNING match_id`
 
 export const STATS_SQL = 'SELECT total, updated_at FROM match_stats WHERE id = 1'
 export class MatchValidationError extends Error {}
+// Match JavaScript trim() when detecting blank legacy values in SQLite.
+const DEMO_WHITESPACE = '\t\n\v\f\r \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000\ufeff'
+
+function missingDemoLink(value) {
+  return value == null || (typeof value === 'string' && !value.trim())
+}
 
 export function matchId(value) {
   const id = typeof value === 'string' && /^[1-9]\d*$/.test(value) ? Number(value) : value
@@ -69,10 +75,55 @@ export async function readPage(db, page, size) {
   }
 }
 
-export async function existingIds(db, ids) {
+export async function existingIds(db, ids, includeDemoStatus = false) {
   const unique = [...new Set(ids.map(matchId))]
-  if (!unique.length) return { existing: [], missing: [] }
-  const result = await db.prepare(`SELECT match_id FROM matches WHERE match_id IN (${unique.map(() => '?').join(',')})`).bind(...unique).all()
+  if (!unique.length) return { existing: [], missing: [], ...(includeDemoStatus ? { missing_demo: [] } : {}) }
+  const result = await db.prepare(`SELECT match_id${includeDemoStatus ? ', payload' : ''} FROM matches WHERE match_id IN (${unique.map(() => '?').join(',')})`).bind(...unique).all()
   const existing = new Set(result.results.map(row => row.match_id))
-  return { existing: unique.filter(id => existing.has(id)), missing: unique.filter(id => !existing.has(id)) }
+  const output = { existing: unique.filter(id => existing.has(id)), missing: unique.filter(id => !existing.has(id)) }
+  if (includeDemoStatus) {
+    const pending = new Set(result.results.filter(row => missingDemoLink(JSON.parse(row.payload).demo_link)).map(row => row.match_id))
+    output.missing_demo = unique.filter(id => pending.has(id))
+  }
+  return output
+}
+
+export async function fillDemoLinks(db, records, updatedAt) {
+  const unique = new Map()
+  for (const record of records) {
+    if (!record || typeof record !== 'object' || Array.isArray(record)
+      || Object.keys(record).some(key => !['match_id', 'demo_link'].includes(key))) {
+      throw new MatchValidationError('Each update must contain only match_id and demo_link')
+    }
+    const id = matchId(record.match_id)
+    const link = typeof record.demo_link === 'string' ? record.demo_link.trim() : ''
+    if (!/^https:\/\/www\.hltv\.org\/download\/demo\/[1-9]\d*$/.test(link)) {
+      throw new MatchValidationError('demo_link must be an HTTPS HLTV demo URL')
+    }
+    if (unique.has(id) && unique.get(id) !== link) {
+      throw new MatchValidationError('Conflicting demo links for the same match_id')
+    }
+    unique.set(id, link)
+  }
+  const patches = JSON.stringify([...unique].map(([match_id, demo_link]) => ({ match_id, demo_link })))
+  const results = await db.batch([
+    db.prepare(`WITH patches AS (
+      SELECT json_extract(value, '$.match_id') AS match_id,
+        json_extract(value, '$.demo_link') AS demo_link FROM json_each(?)
+    ) UPDATE matches SET payload = json_set(payload, '$.demo_link',
+      (SELECT patches.demo_link FROM patches WHERE patches.match_id = matches.match_id))
+      WHERE match_id IN (SELECT match_id FROM patches)
+        AND COALESCE(trim(json_extract(payload, '$.demo_link'), ?), '') = ''
+      RETURNING match_id`).bind(patches, DEMO_WHITESPACE),
+    // changes() refers to the preceding UPDATE; retries with no changes do not
+    // bump archive metadata. All statements commit or roll back together.
+    db.prepare('UPDATE match_stats SET updated_at = ? WHERE id = 1 AND changes() > 0').bind(updatedAt),
+    db.prepare(STATS_SQL),
+    db.prepare(`SELECT match_id, payload FROM matches WHERE match_id IN
+      (SELECT json_extract(value, '$.match_id') FROM json_each(?))`).bind(patches),
+  ])
+  const filled = results[0].results.length
+  const stats = results[2].results[0]
+  const complete = results[3].results.filter(row => !missingDemoLink(JSON.parse(row.payload).demo_link)).map(row => row.match_id)
+  return { filled, skipped: records.length - filled, complete, total: stats.total, updatedAt: stats.updated_at }
 }

@@ -149,6 +149,87 @@ test('exists checks return known and missing IDs without changing stored data', 
   assert.equal((await post({ match_ids: [1, -2] }, '/matches/exists')).status, 400)
 })
 
+test('opt-in existence checks identify missing demos and preserve the old response contract', async t => {
+  const { post } = setup(t)
+  await post([match(1), match(2, { demo_link: null }), match(3, { demo_link: '' }),
+    match(4, { demo_link: '  ' }), match(5, { demo_link: 'https://www.hltv.org/download/demo/111' })])
+  assert.deepEqual(await (await post({ match_ids: [1, 2, 3, 4, 5, 6], include_demo_status: true }, '/matches/exists')).json(),
+    { existing: [1, 2, 3, 4, 5], missing: [6], missing_demo: [1, 2, 3, 4] })
+  assert.deepEqual(await (await post({ match_ids: [], include_demo_status: true }, '/matches/exists')).json(),
+    { existing: [], missing: [], missing_demo: [] })
+  assert.equal((await post({ match_ids: [1], include_demo_status: 'yes' }, '/matches/exists')).status, 400)
+})
+
+test('demo fill changes only empty demo_link and preserves original match fields, order, count and ingestion time', async t => {
+  const { post, page, sqlite } = setup(t)
+  const original = match(1, { demo_link: null, match_time: '2026-12-04T14:20:00Z', score: '2 - 0', custom: { keep: true } })
+  await post([original])
+  const before = { ...sqlite.prepare('SELECT * FROM matches WHERE match_id=1').get() }
+  sqlite.prepare("UPDATE match_stats SET updated_at='2000-01-01T00:00:00Z'").run()
+  const result = await (await post({ matches: [{ match_id: '1', demo_link: 'https://www.hltv.org/download/demo/114434' }] }, '/matches/demo-links')).json()
+  assert.equal(result.filled, 1)
+  assert.equal(result.skipped, 0)
+  assert.equal(result.total, 1)
+  assert.deepEqual(result.complete, [1])
+  assert.notEqual(result.updatedAt, '2000-01-01T00:00:00Z')
+  assert.deepEqual((await page()).data, [{ ...original, demo_link: 'https://www.hltv.org/download/demo/114434' }])
+  const after = { ...sqlite.prepare('SELECT * FROM matches WHERE match_id=1').get() }
+  assert.deepEqual({ ...after, payload: before.payload }, before)
+  const retry = await (await post({ matches: [{ match_id: 1, demo_link: 'https://www.hltv.org/download/demo/999' }] }, '/matches/demo-links/')).json()
+  assert.equal(retry.filled, 0)
+  assert.equal(retry.updatedAt, result.updatedAt)
+  assert.equal((await page()).data[0].demo_link, 'https://www.hltv.org/download/demo/114434')
+})
+
+test('demo fill supports absent and blank links but never creates a missing match', async t => {
+  const { post, page } = setup(t)
+  await post([match(1), match(2, { demo_link: '' }), match(3, { demo_link: ' \t\n\u00a0' })])
+  const result = await (await post({ matches: [1, 2, 3, 4].map(match_id => ({ match_id, demo_link: 'https://www.hltv.org/download/demo/111' })) }, '/matches/demo-links')).json()
+  assert.equal(result.filled, 3)
+  assert.equal(result.skipped, 1)
+  assert.equal(result.total, 3)
+  assert.deepEqual(result.complete.sort(), [1, 2, 3])
+  assert.equal((await page()).data.some(m => m.match_id === 4), false)
+  const empty = await (await post({ matches: [] }, '/matches/demo-links')).json()
+  assert.equal(empty.filled, 0)
+  assert.equal(empty.updatedAt, result.updatedAt)
+})
+
+test('invalid demo updates reject the whole request, including attempts to modify other match fields', async t => {
+  const { post, page } = setup(t)
+  await post([match(1, { demo_link: null })])
+  const valid = { match_id: 1, demo_link: 'https://www.hltv.org/download/demo/111' }
+  for (const bad of [{ ...valid, team1: 'changed' }, { ...valid, demo_link: null },
+    { ...valid, demo_link: 'https://example.com/demo' }, { ...valid, match_id: 0 }]) {
+    assert.equal((await post({ matches: [valid, bad] }, '/matches/demo-links')).status, 400)
+    assert.equal((await page()).data[0].demo_link, null)
+  }
+  assert.equal((await post({ matches: [valid, { ...valid, demo_link: 'https://www.hltv.org/download/demo/222' }] }, '/matches/demo-links')).status, 400)
+  assert.equal((await post({ matches: Array.from({ length: 101 }, () => valid) }, '/matches/demo-links')).status, 400)
+  assert.equal((await post([valid], '/matches/demo-links')).status, 400)
+})
+
+test('demo updates roll back if archive metadata cannot be updated', async t => {
+  const { post, page, sqlite } = setup(t)
+  await post([match(1, { demo_link: null })])
+  sqlite.exec("CREATE TRIGGER reject_demo_stats BEFORE UPDATE ON match_stats BEGIN SELECT RAISE(ABORT, 'test failure'); END")
+  assert.equal((await post({ matches: [{ match_id: 1, demo_link: 'https://www.hltv.org/download/demo/111' }] }, '/matches/demo-links')).status, 503)
+  assert.equal((await page()).data[0].demo_link, null)
+  assert.equal((await page()).total, 1)
+})
+
+test('demo fill handles one full batch and duplicate IDs without replacing existing links', async t => {
+  const { post } = setup(t)
+  await post(Array.from({ length: 100 }, (_, i) => match(i + 1, { demo_link: null })))
+  const updates = Array.from({ length: 100 }, (_, i) => ({ match_id: i + 1, demo_link: `https://www.hltv.org/download/demo/${i + 1}` }))
+  const result = await (await post({ matches: updates }, '/matches/demo-links')).json()
+  assert.equal(result.filled, 100)
+  assert.equal(result.complete.length, 100)
+  const duplicate = await (await post({ matches: [updates[0], updates[0]] }, '/matches/demo-links')).json()
+  assert.equal(duplicate.filled, 0)
+  assert.equal(duplicate.skipped, 2)
+})
+
 test('invalid IDs, unsupported bodies and invalid timestamps cannot partially insert data', async t => {
   const { post, page } = setup(t)
   for (const payload of [null, false, 0, {}, [1], [match(0)], [match(-1)], [match(1.5)], [match(Number.MAX_SAFE_INTEGER + 1)], [match(1), match(2, { match_date: '2026-02-30' })], [match(1, { match_time: '2026-12-04T12:00:00' })], [match(1, { match_time: 'not-a-time' })], Array.from({ length: 1001 }, (_, i) => match(i + 1))]) {
@@ -174,9 +255,9 @@ test('query uses the match-time index rather than a temporary sort', t => {
   assert.doesNotMatch(plan, /TEMP B-TREE/)
 })
 
-test('both write endpoints require the token, including checks; URL tokens are not accepted', async t => {
+test('all write endpoints require the token, including checks and demo fills; URL tokens are not accepted', async t => {
   const { post, request, page } = setup(t)
-  for (const path of ['/matches', '/matches/exists']) {
+  for (const path of ['/matches', '/matches/exists', '/matches/demo-links']) {
     for (const authorization of ['', 'Bearer wrong', 'Basic abc', `Bearer ${token} extra`]) {
       assert.equal((await post([], path, { Authorization: authorization })).status, 401)
     }

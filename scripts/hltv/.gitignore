@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+venv/
+*.db
+*.db-*
+matches.json
+matches.jsonl
+seen_ids.json
+html/
+backups/
+.staging*/
+.fetch.lock
+.matches-*
+browser-profile/

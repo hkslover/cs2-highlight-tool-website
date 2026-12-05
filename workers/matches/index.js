@@ -1,4 +1,4 @@
-import { existingIds, insertMatches, MatchValidationError, readPage } from './storage.js'
+import { existingIds, fillDemoLinks, insertMatches, MatchValidationError, readPage } from './storage.js'
 
 const MAX_BODY_BYTES = 1024 * 1024
 const ALLOWED_METHODS = 'GET, HEAD, POST, OPTIONS'
@@ -88,7 +88,8 @@ async function readBody(request) {
 async function handleRequest(request, env) {
   const url = new URL(request.url)
   const checkingIds = url.pathname === '/matches/exists' || url.pathname === '/matches/exists/'
-  if (!checkingIds && url.pathname !== '/matches' && url.pathname !== '/matches/') {
+  const fillingDemos = url.pathname === '/matches/demo-links' || url.pathname === '/matches/demo-links/'
+  if (!checkingIds && !fillingDemos && url.pathname !== '/matches' && url.pathname !== '/matches/') {
     return jsonResponse({ error: 'not_found' }, 404)
   }
 
@@ -106,7 +107,7 @@ async function handleRequest(request, env) {
   if (!['GET', 'HEAD', 'POST'].includes(request.method)) {
     return jsonResponse({ error: 'method_not_allowed' }, 405, { Allow: ALLOWED_METHODS })
   }
-  if (checkingIds && request.method !== 'POST') {
+  if ((checkingIds || fillingDemos) && request.method !== 'POST') {
     return jsonResponse({ error: 'method_not_allowed' }, 405, { Allow: 'POST, OPTIONS' })
   }
 
@@ -147,7 +148,16 @@ async function handleRequest(request, env) {
         if (!Array.isArray(parsed?.match_ids) || parsed.match_ids.length > 100) {
           return jsonResponse({ error: 'invalid_match_ids', message: 'Provide {match_ids: [...]} with at most 100 IDs.' }, 400)
         }
-        return jsonResponse(await existingIds(env.MATCHES_DB, parsed.match_ids))
+        if (parsed.include_demo_status !== undefined && typeof parsed.include_demo_status !== 'boolean') {
+          return jsonResponse({ error: 'invalid_match_ids', message: 'include_demo_status must be boolean.' }, 400)
+        }
+        return jsonResponse(await existingIds(env.MATCHES_DB, parsed.match_ids, parsed.include_demo_status === true))
+      }
+      if (fillingDemos) {
+        if (!Array.isArray(parsed?.matches) || parsed.matches.length > 100) {
+          return jsonResponse({ error: 'invalid_demo_links', message: 'Provide {matches: [...]} with at most 100 demo updates.' }, 400)
+        }
+        return jsonResponse({ ok: true, ...await fillDemoLinks(env.MATCHES_DB, parsed.matches, new Date().toISOString()) })
       }
       const records = Array.isArray(parsed) ? parsed : parsed?.matches
       if (!Array.isArray(records) || records.length > 1000) {
@@ -157,7 +167,7 @@ async function handleRequest(request, env) {
       return jsonResponse({ ok: true, ...result, bytes: body.bytes })
     } catch (error) {
       if (error instanceof MatchValidationError) {
-        return jsonResponse({ error: checkingIds ? 'invalid_match_ids' : 'invalid_matches', message: error.message }, 400)
+        return jsonResponse({ error: checkingIds ? 'invalid_match_ids' : fillingDemos ? 'invalid_demo_links' : 'invalid_matches', message: error.message }, 400)
       }
       throw error
     }

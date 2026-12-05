@@ -7,6 +7,7 @@
 | `GET /matches` | 公开读取，按比赛时间倒序，默认第 1 页、每页 20 条 |
 | `POST /matches` | 验证密钥后追加新比赛；已有 `match_id` 一律忽略，不覆盖、不删除 |
 | `POST /matches/exists` | 验证密钥后批量判断哪些比赛 ID 已同步 |
+| `POST /matches/demo-links` | 验证密钥后只补齐已有比赛的空 demo_link；不覆盖已有链接或其他字段 |
 | `HEAD /matches` | 与 GET 相同的状态、响应头，没有响应体 |
 | `OPTIONS` | CORS 预检，允许 Authorization 和 Content-Type |
 
@@ -36,7 +37,7 @@ POST 最大 1 MiB、每批最多 1000 场，要求 JSON Content-Type。日期或
 
 ## 抓取端增量同步
 
-每轮访问 HLTV results，提取其中的比赛 ID，分批查询：
+采集范围现限定为 HLTV results 顶部的 Featured 区块，不同步普通 results 表格。脚本见 [fetch_hltv.py](../../scripts/hltv/fetch_hltv.py)。比赛时间和 demo_link 从比赛详情页获取，详情时间未知时留队重试；每轮提取 Featured 比赛 ID 后分批查询：
 
 ```sh
 curl --fail-with-body https://cs2.snowblog.xyz/matches/exists \
@@ -49,9 +50,29 @@ curl --fail-with-body https://cs2.snowblog.xyz/matches/exists \
 {"existing":[2401068,2401067],"missing":[9999999]}
 ```
 
-每次最多检查 100 个 ID，重复 ID 自动合并；空列表返回两个空数组。只对 missing 抓取详情并提交，existing 不再访问详情。没有新比赛时无需调用追加接口。20 仅为 API 默认每页条数，不是抓取数量或历史数量的限制。
+每次最多检查 100 个 ID，重复 ID 自动合并；空列表返回两个空数组。旧请求的响应格式保持不变。设置 `include_demo_status: true` 时额外返回 `missing_demo`，表示已有比赛中链接不存在、为 null 或空白字符串的 ID，例如：
 
-避免把尚未抓取成功的 ID 作为占位记录提交：一旦入库，之后便按既有比赛跳过。按“已有即忽略”的规则，原来为空的 demo_link 或比赛时间也不会被后续重复提交补齐。
+```json
+{"existing":[2400778,2400779],"missing":[],"missing_demo":[2400779]}
+```
+
+采集器对 missing 抓详情并追加；对 missing_demo 重新抓详情并补链接；已有且链接完整的比赛跳过。20 仅为 API 默认每页条数，不限制同步数量或历史总量。
+
+新比赛详情未成功或时间未知时不提交占位记录。有真实比赛时间但尚无 demo 的记录可先入库，之后持续补抓。普通追加接口仍忽略重复 ID；只有下面的专用接口允许补齐空链接。
+
+## 补齐 demo 链接
+
+```json
+{"matches":[{"match_id":2400779,"demo_link":"https://www.hltv.org/download/demo/114428"}]}
+```
+
+提交到 `POST /matches/demo-links`，要求与追加接口相同的 Bearer token 和 JSON Content-Type，每批最多 100 条、总请求不超过 1 MiB。每条只允许 match_id 和 demo_link；链接必须为 HTTPS HLTV `/download/demo/<id>` 地址。
+
+```json
+{"ok":true,"filled":1,"skipped":0,"complete":[2400779],"total":16,"updatedAt":"2026-12-05T04:00:00.000Z"}
+```
+
+仅更新目标记录为空的 demo_link，不新增缺失比赛，不覆盖已有链接，不改变其他 payload 字段、比赛时间排序键或 ingested_at。filled 为实际补齐数量；skipped 包含已有链接、重复项和不存在的比赛。complete 返回本批中已存在且链接完整的 ID，供采集端确认队列完成状态。无实际变化时不会推进 updatedAt。整批更新、全局更新时间与确认查询在同一个 D1 事务内执行。
 
 ## 时间排序与分页
 
@@ -71,7 +92,7 @@ GET /matches?pages=2&size=20
 
 排序优先使用 `match_time`，要求带时区的 ISO 时间戳；统一换算为 UTC 时间排序。仅有 `match_date`（有效 YYYY-MM-DD）时，内部排序键取当天 UTC 00:00；这不表示已知开赛时间，原始 match_time 仍为空。日期也未知的历史记录排在末尾。同一排序键下按 match_id 倒序稳定排序。fetched_at、updated_at 不作为比赛时间。
 
-响应保留 `X-Matches-Updated-At`，表示档案最后新增时间；使用 `Cache-Control: no-store` 避免额外 HTTP 缓存。
+响应保留 `X-Matches-Updated-At`，表示档案最后新增或补齐链接的时间；使用 `Cache-Control: no-store` 避免额外 HTTP 缓存。
 
 ## D1 存储与迁移
 
@@ -79,20 +100,13 @@ GET /matches?pages=2&size=20
 
 - matches：match_id 主键、sort_time 排序键、payload 原始记录 JSON、ingested_at 入库时间。
 - idx_matches_time：时间和 ID 的复合索引。
-- match_stats：触发器维护总条数和最后新增时间，分页无需每次扫描全表计数。
+- match_stats：插入、删除触发器维护总条数；新增及补齐链接会推进档案更新时间，分页无需每次扫描全表计数。
 
 `INSERT ... ON CONFLICT(match_id) DO NOTHING RETURNING match_id` 保证只新增。批量写入和分页读取分别通过一次 D1 batch 完成。查询只提取当前页，不再读取、解析整个历史 JSON；较深页码的 OFFSET 仍会增加扫描量。
 
-旧 `CS2_MATCHES_KV` 及其 matches key 保留为迁移前备份，运行时不再读写它。D1 出错时返回 503，不会自动切回已经过期的 KV。此 KV 备份不会包含迁移后新增的记录。
+切换为仅 Featured 采集时，按用户要求已备份并删除 D1 原有的 204 场历史比赛、重置 match_stats，同时删除旧 `CS2_MATCHES_KV` 的 matches key。KV namespace/binding 保留，但运行时不读写 KV；D1 出错返回 503。
 
-迁移脚本可重复运行，不改写已有行，也不删除 KV：
-
-```sh
-# 通过凭据管理方式设置 CLOUDFLARE_API_TOKEN，需 KV 读取及 D1 编辑权限
-npm run migrate:matches
-```
-
-先迁移、再发布 Worker；发布后再次迁移并比较 ID，接收切换前最后一批 KV 写入。SQL 迁移通过上述独立凭据执行，不要求 Git 构建 Token 获得 D1 管理权限。
+`migrate.mjs` 是先前从 KV 导入 D1 的一次性历史迁移工具，已不属于当前采集流程；旧 KV key 已删除，不应重新导入旧快照。正常部署不会运行该工具。
 
 ## 部署
 
